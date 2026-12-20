@@ -8,7 +8,7 @@ A **project-scoped cross-session collaboration board plugin** for **Google Antig
 
 ---
 
-## Why Collab Board (The Pain Points It Solves)
+## Why Collab Board
 
 When multiple AI sessions (or different agent tools — e.g., `@Code`, `@Art`, `@Audio`, `@Model3D`) work inside the same project, four problems quickly surface:
 
