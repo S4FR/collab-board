@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local runtime state (do not commit personal test boards)
+.collab/
+.agents/rules/collab-board.md

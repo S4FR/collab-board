@@ -1,0 +1,12 @@
+{
+  "name": "collab-board",
+  "displayName": "Cross-Session Collab Board",
+  "description": "Project-scoped V2.1 Maildir cross-session collaboration board (.collab/) with ROSTER, multicast tickets, anti-ping-pong circuit breaker, and low-token pull/status CLI.",
+  "version": "2.1.0",
+  "author": "knigh",
+  "suggestedPrompts": [
+    "初始化当前项目的跨会话协作看板（.collab/）",
+    "@Art 拉取我的待办单据并按契约条款处理",
+    "@Code 验收待审单据并在闭环后自动归档"
+  ]
+}
