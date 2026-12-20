@@ -1,5 +1,7 @@
 # Collab Board — Antigravity 跨会话协作公告栏 (V2.1)
 
+**中文** | [English](./README.en.md)
+
 一个专为 **Google Antigravity** 设计的**项目级跨会话协作公告栏 Plugin**，用于解决同一个工作区内、不同职责的独立会话（例如 `@Art` 美术资产会话、`@Code` 工程代码会话、`@Audio` 音频会话、`@Design` 策划配置会话）之间的结构化交接、双向验收与状态同步问题。同时因为底层采用纯文件 Maildir + 零依赖 Python CLI，**其他 Agent 工具**只需复制本插件目录并做轻量适配，即可读写同一个 `.collab/` 公告栏协同工作。
 
 ---
