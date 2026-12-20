@@ -38,6 +38,25 @@
 
 ---
 
+## 实现方式与原理
+
+1. **Maildir 分片存储与原子写入**
+   - 每条协作单据独立存为一个 `.collab/open/<YYYYMMDD>-<from>-<4hex>.md` 文件（顶部为标准 JSON Frontmatter，底部为 Markdown 正文与追加日志），消除单文件并发建单冲突。
+   - `board.py` 仅使用 Python 3 标准库，所有写入均采用「同目录临时文件 + `fsync` + `os.replace`」原子替换，归档采用 `os.replace` 整文件移动。
+2. **渐进式披露 + 工作区防遗忘锚点**
+   - 全局插件本身**不包含常驻 `rules/`**，非协作项目只加载 2 行 Skill 描述；
+   - 显式启用或执行 `init` 时，动态将脚本真实路径写入项目内的 `.agents/rules/collab-board.md`（`trigger: always_on`），防止长会话与上下文压缩后忘记 `board.py` 工作流，同时不影响其他项目。
+3. **热路径压缩与契约切片**
+   - `pull --for @Role` 将“读花名册 → 筛选待办 → 读单据 → 读契约”合并为 **1 次 CLI 调用**：自动内联关联单据，用正则按 `### R-XX:` 标题精确截取被引用的规则块并去重；空队列仅返回单行 `EMPTY`。
+   - 所有写操作仅输出 1–2 行紧凑回执，并禁止 Agent 默认读取 `.collab/archive/`，避免历史数据污染上下文。
+4. **确定性状态机与防乒乓熔断**
+   - 状态变更、角色权限（接收方仅改自身子状态、仅发起方 `verify`）、多端全员闭环归档（`fyi` 全员 `ACK` / `task` 全员 `VERIFIED`）全部由 `board.py` 强校验，不依赖 LLM 手改元数据。
+   - `verify --result reject` 累计 `bounce_count >= 2` 自动置为 `BLOCKED_HUMAN` 并拒绝后续自动修改/验收，强制升级给人类裁决后通过 `unlock` 解锁。
+5. **跨工具通用的底层设计**
+   - 不依赖任何私有 MCP 服务、数据库或特定 IDE 的内存状态，只依赖**共享工作区文件系统 + Python 3 标准库 CLI**。因此任何能运行命令并读写文件的 Agent 工具都可以无缝接入同一个 `.collab/`。
+
+---
+
 ## 架构一览
 
 ```text
