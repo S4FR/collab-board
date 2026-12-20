@@ -21,6 +21,7 @@ Cold-path commands:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import json
 import os
@@ -28,8 +29,11 @@ import re
 import secrets
 import sys
 import tempfile
+import time
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Iterator
 
 VALID_ROSTER_STATUSES = {"ACTIVE", "INACTIVE"}
 VALID_TYPES = {"task", "fyi"}
@@ -37,6 +41,8 @@ VALID_PRIORITIES = ("P0", "P1", "P2")
 PRIORITY_RANK = {p: idx for idx, p in enumerate(VALID_PRIORITIES)}
 VALID_UPDATE_STATUSES = {"FIXED", "ACK", "BLOCKED"}
 BOUNCE_LIMIT = 2
+LOCK_SLOTS = 16
+LOCK_TIMEOUT_SECONDS = 10.0
 
 ROLE_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
 TICKET_ID_SAFE_RE = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -52,6 +58,7 @@ Storage Layout (strictly scoped to <project-root>/.collab/, NEVER ~/):
   .collab/reports/                          Externalized long logs or >5 path lists
   .collab/open/<YYYYMMDD>-<from>-<4hex>.md  Active tickets (JSON frontmatter + Markdown body)
   .collab/archive/YYYY-MM/<ticket>.md       Monthly cold archive (NEVER read by default)
+  .collab/.locks/                           Internal OS advisory file locks (serialized RMW)
   .agents/rules/collab-board.md             Workspace always_on anchor rule (installed by init / rule on)
 
 Ticket Frontmatter Schema (JSON between `---` lines):
@@ -62,6 +69,7 @@ Ticket Frontmatter Schema (JSON between `---` lines):
 
 State Machine & Rules:
   - task: OPEN -> FIXED (target via `update`) -> VERIFIED (initiator via `verify --result pass`).
+          `verify` strictly requires target status == FIXED (OPEN/BLOCKED targets are rejected).
           Auto-archived to archive/YYYY-MM/ ONLY when ALL targets are VERIFIED.
           `verify --result reject` returns target to OPEN and increments bounce_count;
           bounce_count >= 2 triggers BLOCKED_HUMAN lock (all agents must stop -> human decides -> `unlock`).
@@ -70,6 +78,7 @@ State Machine & Rules:
 
 Common Troubleshooting:
   - "not registered in ROSTER.md": Run `board.py register --role @Role --scope "..." --desc "..."`.
+  - "expected FIXED": Target has not submitted a fix yet; wait for `update --status FIXED` before `verify`.
   - "locked in BLOCKED_HUMAN": Stop agent loop, summarize disagreement for user, update CONTRACT.md,
     then run `board.py unlock <id> --note "human decision"`.
   - "Permission denied": Only targets may call `update`; only `from` initiator may call `verify`.
@@ -129,6 +138,18 @@ def _ensure_within(path: Path, base: Path) -> Path:
     return resolved
 
 
+def _replace_with_retry(src: str | Path, dst: Path, retries: int = 8) -> None:
+    """Atomic os.replace with brief backoff for transient Windows NTFS sharing locks."""
+    for attempt in range(retries):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == retries - 1:
+                raise
+            time.sleep(0.015 * (attempt + 1))
+
+
 def _atomic_write_text(path: Path, content: str) -> None:
     """Write UTF-8 LF text atomically via same-directory temp file + os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -147,7 +168,7 @@ def _atomic_write_text(path: Path, content: str) -> None:
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_name, path)
+        _replace_with_retry(tmp_name, path)
         tmp_name = None
     finally:
         if tmp_name is not None:
@@ -165,8 +186,75 @@ def _atomic_move_to_archive(src: Path, archive_root: Path, month: str | None = N
     dest_dir = _ensure_within(archive_root / target_month, archive_root)
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest_path = _ensure_within(dest_dir / src.name, archive_root)
-    os.replace(src, dest_path)
+    _replace_with_retry(src, dest_path)
     return dest_path
+
+
+def _ticket_lock_name(ticket_stem: str) -> str:
+    """Map ticket ID to a fixed lock stripe to avoid unbounded lockfile growth and unlink races."""
+    slot = zlib.crc32(ticket_stem.encode("utf-8")) % LOCK_SLOTS
+    return f"ticket-{slot:02x}"
+
+
+@contextlib.contextmanager
+def _file_lock(
+    collab_dir: Path, lock_name: str, timeout: float = LOCK_TIMEOUT_SECONDS
+) -> Iterator[None]:
+    """Cross-platform exclusive advisory file lock (POSIX flock / Windows msvcrt.locking).
+
+    Locks a dedicated companion file under `.collab/.locks/` (never the target file itself) so
+    `os.replace` on target files never hits Windows sharing violations, and never unlinks lockfiles
+    to avoid POSIX inode-replacement races.
+    """
+    locks_dir = _ensure_within(collab_dir / ".locks", collab_dir)
+    locks_dir.mkdir(parents=True, exist_ok=True)
+    locks_gitignore = locks_dir / ".gitignore"
+    if not locks_gitignore.exists():
+        try:
+            locks_gitignore.write_text("*\n", encoding="utf-8", newline="\n")
+        except OSError:
+            pass
+
+    lock_path = _ensure_within(locks_dir / f"{lock_name}.lock", locks_dir)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    acquired = False
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise SystemExit(
+                        f"[ERROR] Timed out after {timeout:g}s waiting for lock `{lock_name}`."
+                    )
+                time.sleep(0.02)
+        yield
+    finally:
+        if acquired:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
 
 
 def _normalize_role(raw: str) -> str:
@@ -338,12 +426,17 @@ def _append_log(body: str, timestamp: str, actor: str, action: str, note: str) -
     return f"{trimmed}\n\n## 处理记录\n\n{log_line}"
 
 
-def _resolve_open_ticket(open_dir: Path, raw_id: str) -> Path:
+def _normalize_ticket_stem(raw_id: str) -> str:
     stem = raw_id.strip()
     if stem.endswith(".md"):
         stem = stem[:-3]
     if not TICKET_ID_SAFE_RE.fullmatch(stem):
         raise SystemExit(f"[ERROR] Invalid ticket ID: {raw_id!r}")
+    return stem
+
+
+def _resolve_open_ticket(open_dir: Path, raw_id: str) -> Path:
+    stem = _normalize_ticket_stem(raw_id)
     candidate = _ensure_within(open_dir / f"{stem}.md", open_dir)
     if not candidate.exists():
         raise SystemExit(f"[ERROR] Open ticket not found: .collab/open/{stem}.md")
@@ -484,43 +577,48 @@ def cmd_init(args: argparse.Namespace) -> int:
 def cmd_register(args: argparse.Namespace) -> int:
     _, collab_dir = _resolve_project_root(args.root)
     roster_path = _ensure_within(collab_dir / "ROSTER.md", collab_dir)
-    lines, entries, table_header, table_end = _parse_roster(roster_path)
-    if table_header is None or table_end is None:
-        raise SystemExit("[ERROR] Roster table header (`| Role ID | ... |`) not found in .collab/ROSTER.md.")
+    if not roster_path.exists():
+        raise SystemExit("[ERROR] .collab/ROSTER.md not found. Run `board.py init` first.")
 
     role_id = _normalize_role(args.role)
     status = args.status.strip().upper()
     if status not in VALID_ROSTER_STATUSES:
         raise SystemExit(f"[ERROR] Invalid status: {status!r}. Allowed: ACTIVE, INACTIVE.")
 
-    lookup = _roster_lookup(entries)
-    existing = lookup.get(role_id.lower())
+    with _file_lock(collab_dir, "roster"):
+        lines, entries, table_header, table_end = _parse_roster(roster_path)
+        if table_header is None or table_end is None:
+            raise SystemExit("[ERROR] Roster table header (`| Role ID | ... |`) not found in .collab/ROSTER.md.")
 
-    if existing is None:
-        if not args.scope or not args.desc:
-            raise SystemExit("[ERROR] Registering a new role requires both --scope and --desc.")
-        desc = _clean_md_cell(args.desc)
-        scope_clean = _clean_md_cell(args.scope)
-        if not scope_clean.startswith("`"):
-            scope_clean = f"`{scope_clean}`"
-        new_row = f"| `{role_id}` | {desc} | {scope_clean} | `{status}` |"
-        lines.insert(table_end, new_row)
-        action = "added"
-        final_role = role_id
-    else:
-        final_role = existing.role_id
-        desc = _clean_md_cell(args.desc) if args.desc else existing.desc
-        if args.scope:
+        lookup = _roster_lookup(entries)
+        existing = lookup.get(role_id.lower())
+
+        if existing is None:
+            if not args.scope or not args.desc:
+                raise SystemExit("[ERROR] Registering a new role requires both --scope and --desc.")
+            desc = _clean_md_cell(args.desc)
             scope_clean = _clean_md_cell(args.scope)
             if not scope_clean.startswith("`"):
                 scope_clean = f"`{scope_clean}`"
+            new_row = f"| `{role_id}` | {desc} | {scope_clean} | `{status}` |"
+            lines.insert(table_end, new_row)
+            action = "added"
+            final_role = role_id
         else:
-            scope_clean = existing.scope
-        updated_row = f"| `{final_role}` | {desc} | {scope_clean} | `{status}` |"
-        lines[existing.line_index] = updated_row
-        action = "updated"
+            final_role = existing.role_id
+            desc = _clean_md_cell(args.desc) if args.desc else existing.desc
+            if args.scope:
+                scope_clean = _clean_md_cell(args.scope)
+                if not scope_clean.startswith("`"):
+                    scope_clean = f"`{scope_clean}`"
+            else:
+                scope_clean = existing.scope
+            updated_row = f"| `{final_role}` | {desc} | {scope_clean} | `{status}` |"
+            lines[existing.line_index] = updated_row
+            action = "updated"
 
-    _atomic_write_text(roster_path, "\n".join(lines).rstrip() + "\n")
+        _atomic_write_text(roster_path, "\n".join(lines).rstrip() + "\n")
+
     print(f"OK register {final_role} [{status}] scope={scope_clean.strip('`')} ({action})")
     return 0
 
@@ -598,40 +696,42 @@ def cmd_create(args: argparse.Namespace) -> int:
     month_tag = now.strftime("%Y-%m")
     from_slug = from_role.lstrip("@").lower()
 
-    ticket_id = ""
-    ticket_path: Path | None = None
-    for _ in range(32):
-        candidate_id = f"{date_tag}-{from_slug}-{secrets.token_hex(2)}"
-        cand_open = _ensure_within(open_dir / f"{candidate_id}.md", collab_dir)
-        cand_arch = archive_dir / month_tag / f"{candidate_id}.md"
-        if not cand_open.exists() and not cand_arch.exists():
-            ticket_id = candidate_id
-            ticket_path = cand_open
-            break
-    if ticket_path is None:
-        raise SystemExit("[ERROR] Failed to allocate a unique ticket ID after 32 attempts.")
-
-    meta: dict[str, object] = {
-        "id": ticket_id,
-        "type": ticket_type,
-        "priority": priority,
-        "title": title,
-        "from": from_role,
-        "targets": targets,
-        "rules": rules,
-        "bounce_count": 0,
-        "blocked_human": False,
-        "created_at": now_iso,
-        "updated_at": now_iso,
-    }
     target_str = ",".join(targets.keys())
     rule_suffix = f", rules=`{','.join(rules)}`" if rules else ""
-    body = (
-        f"## 问题描述与期望规范\n\n{body_input}\n\n"
-        f"## 处理记录\n\n"
-        f"- `{now_iso}` `[{from_role}]` `CREATE`: 创建单据（priority=`{priority}`, type=`{ticket_type}`, targets=`{target_str}`{rule_suffix}）"
-    )
-    _atomic_write_text(ticket_path, _serialize_ticket(meta, body))
+
+    with _file_lock(collab_dir, "create"):
+        ticket_id = ""
+        ticket_path: Path | None = None
+        for _ in range(32):
+            candidate_id = f"{date_tag}-{from_slug}-{secrets.token_hex(2)}"
+            cand_open = _ensure_within(open_dir / f"{candidate_id}.md", collab_dir)
+            cand_arch = archive_dir / month_tag / f"{candidate_id}.md"
+            if not cand_open.exists() and not cand_arch.exists():
+                ticket_id = candidate_id
+                ticket_path = cand_open
+                break
+        if ticket_path is None:
+            raise SystemExit("[ERROR] Failed to allocate a unique ticket ID after 32 attempts.")
+
+        meta: dict[str, object] = {
+            "id": ticket_id,
+            "type": ticket_type,
+            "priority": priority,
+            "title": title,
+            "from": from_role,
+            "targets": targets,
+            "rules": rules,
+            "bounce_count": 0,
+            "blocked_human": False,
+            "created_at": now_iso,
+            "updated_at": now_iso,
+        }
+        body = (
+            f"## 问题描述与期望规范\n\n{body_input}\n\n"
+            f"## 处理记录\n\n"
+            f"- `{now_iso}` `[{from_role}]` `CREATE`: 创建单据（priority=`{priority}`, type=`{ticket_type}`, targets=`{target_str}`{rule_suffix}）"
+        )
+        _atomic_write_text(ticket_path, _serialize_ticket(meta, body))
 
     rules_part = f" rules={','.join(rules)}" if rules else ""
     print(f"OK create {ticket_id} [{priority}][{ticket_type}] -> {target_str}{rules_part}")
@@ -914,59 +1014,61 @@ def cmd_update(args: argparse.Namespace) -> int:
     open_dir = _ensure_within(collab_dir / "open", collab_dir)
     archive_dir = _ensure_within(collab_dir / "archive", collab_dir)
 
-    ticket_path = _resolve_open_ticket(open_dir, args.id)
-    meta, body = _load_ticket(ticket_path)
-    ticket_id = str(meta.get("id", ticket_path.stem))
-
-    if bool(meta.get("blocked_human", False)):
-        print(f"ERROR BLOCKED_HUMAN {ticket_id}: locked after bounce >= {BOUNCE_LIMIT}; escalate to human and run unlock.")
-        return 1
-
+    stem = _normalize_ticket_stem(args.id)
     actor = _normalize_role(args.by)
-    targets = meta.get("targets")
-    if not isinstance(targets, dict):
-        raise SystemExit(f"[ERROR] Invalid targets map in {ticket_path.name}")
-
-    target_key = _match_key_ci(targets, actor)
-    if target_key is None:
-        raise SystemExit(
-            f"[ERROR] Permission denied: {actor} is not listed in targets ({', '.join(targets.keys())})."
-        )
-
-    ticket_type = str(meta.get("type", "")).lower()
     new_status = args.status.strip().upper()
     if new_status not in VALID_UPDATE_STATUSES:
         raise SystemExit(f"[ERROR] Invalid --status {new_status!r}. Allowed: FIXED, ACK, BLOCKED.")
 
-    if ticket_type == "task" and new_status == "ACK":
-        raise SystemExit("[ERROR] Cannot use ACK on a `task` ticket; use FIXED or BLOCKED.")
-    if ticket_type == "fyi" and new_status == "FIXED":
-        raise SystemExit("[ERROR] Cannot use FIXED on an `fyi` ticket; use ACK or BLOCKED.")
+    with _file_lock(collab_dir, _ticket_lock_name(stem)):
+        ticket_path = _resolve_open_ticket(open_dir, stem)
+        meta, body = _load_ticket(ticket_path)
+        ticket_id = str(meta.get("id", ticket_path.stem))
 
-    if str(targets[target_key]) == "VERIFIED":
-        raise SystemExit(f"[ERROR] Target {target_key} is already VERIFIED and cannot be overwritten.")
+        if bool(meta.get("blocked_human", False)):
+            print(f"ERROR BLOCKED_HUMAN {ticket_id}: locked after bounce >= {BOUNCE_LIMIT}; escalate to human and run unlock.")
+            return 1
 
-    now_iso = _now_iso()
-    targets[target_key] = new_status
-    meta["updated_at"] = now_iso
-    body = _append_log(body, now_iso, target_key, new_status, args.note)
+        targets = meta.get("targets")
+        if not isinstance(targets, dict):
+            raise SystemExit(f"[ERROR] Invalid targets map in {ticket_path.name}")
 
-    if ticket_type == "fyi" and targets and all(str(st) == "ACK" for st in targets.values()):
-        month_tag = _now_local().strftime("%Y-%m")
-        body = _append_log(
-            body,
-            now_iso,
-            "SYSTEM",
-            "ARCHIVED",
-            f"All recipients ACKed fyi; automatically archived to .collab/archive/{month_tag}/.",
-        )
-        _atomic_write_text(ticket_path, _serialize_ticket(meta, body))
-        dest_path = _atomic_move_to_archive(ticket_path, archive_dir, month=month_tag)
-        archive_rel = str(dest_path.relative_to(root)).replace("\\", "/")
-        print(f"OK update {ticket_id} {target_key}={new_status} (ARCHIVED -> {archive_rel})")
-    else:
-        _atomic_write_text(ticket_path, _serialize_ticket(meta, body))
-        print(f"OK update {ticket_id} {target_key}={new_status}")
+        target_key = _match_key_ci(targets, actor)
+        if target_key is None:
+            raise SystemExit(
+                f"[ERROR] Permission denied: {actor} is not listed in targets ({', '.join(targets.keys())})."
+            )
+
+        ticket_type = str(meta.get("type", "")).lower()
+        if ticket_type == "task" and new_status == "ACK":
+            raise SystemExit("[ERROR] Cannot use ACK on a `task` ticket; use FIXED or BLOCKED.")
+        if ticket_type == "fyi" and new_status == "FIXED":
+            raise SystemExit("[ERROR] Cannot use FIXED on an `fyi` ticket; use ACK or BLOCKED.")
+
+        if str(targets[target_key]) == "VERIFIED":
+            raise SystemExit(f"[ERROR] Target {target_key} is already VERIFIED and cannot be overwritten.")
+
+        now_iso = _now_iso()
+        targets[target_key] = new_status
+        meta["updated_at"] = now_iso
+        body = _append_log(body, now_iso, target_key, new_status, args.note)
+
+        if ticket_type == "fyi" and targets and all(str(st) == "ACK" for st in targets.values()):
+            month_tag = _now_local().strftime("%Y-%m")
+            body = _append_log(
+                body,
+                now_iso,
+                "SYSTEM",
+                "ARCHIVED",
+                f"All recipients ACKed fyi; automatically archived to .collab/archive/{month_tag}/.",
+            )
+            _atomic_write_text(ticket_path, _serialize_ticket(meta, body))
+            dest_path = _atomic_move_to_archive(ticket_path, archive_dir, month=month_tag)
+            archive_rel = str(dest_path.relative_to(root)).replace("\\", "/")
+            print(f"OK update {ticket_id} {target_key}={new_status} (ARCHIVED -> {archive_rel})")
+        else:
+            _atomic_write_text(ticket_path, _serialize_ticket(meta, body))
+            print(f"OK update {ticket_id} {target_key}={new_status}")
 
     return 0
 
@@ -976,97 +1078,105 @@ def cmd_verify(args: argparse.Namespace) -> int:
     open_dir = _ensure_within(collab_dir / "open", collab_dir)
     archive_dir = _ensure_within(collab_dir / "archive", collab_dir)
 
-    ticket_path = _resolve_open_ticket(open_dir, args.id)
-    meta, body = _load_ticket(ticket_path)
-    ticket_id = str(meta.get("id", ticket_path.stem))
-
-    if bool(meta.get("blocked_human", False)):
-        print(f"ERROR BLOCKED_HUMAN {ticket_id}: locked after bounce >= {BOUNCE_LIMIT}; escalate to human and run unlock.")
-        return 1
-
-    ticket_type = str(meta.get("type", "")).lower()
-    if ticket_type != "task":
-        raise SystemExit(
-            f"[ERROR] `verify` only applies to `task` tickets ({ticket_id} is `{ticket_type}`)."
-        )
-
+    stem = _normalize_ticket_stem(args.id)
     actor = _normalize_role(args.by)
-    initiator = str(meta.get("from", ""))
-    if actor.lower() != initiator.lower():
-        raise SystemExit(
-            f"[ERROR] Permission denied: only initiator {initiator} may call `verify` (got {actor})."
-        )
-
-    targets = meta.get("targets")
-    if not isinstance(targets, dict):
-        raise SystemExit(f"[ERROR] Invalid targets map in {ticket_path.name}")
-
     target_req = _normalize_role(args.target)
-    target_key = _match_key_ci(targets, target_req)
-    if target_key is None:
-        raise SystemExit(
-            f"[ERROR] Target {target_req} is not in ticket targets ({', '.join(targets.keys())})."
-        )
-
-    if str(targets[target_key]) == "VERIFIED":
-        raise SystemExit(f"[ERROR] Target {target_key} is already VERIFIED.")
-
     result = args.result.strip().lower()
     if result not in {"pass", "reject"}:
         raise SystemExit(f"[ERROR] Invalid --result {result!r}. Allowed: pass, reject.")
 
-    now_iso = _now_iso()
-    meta["updated_at"] = now_iso
+    with _file_lock(collab_dir, _ticket_lock_name(stem)):
+        ticket_path = _resolve_open_ticket(open_dir, stem)
+        meta, body = _load_ticket(ticket_path)
+        ticket_id = str(meta.get("id", ticket_path.stem))
 
-    if result == "pass":
-        targets[target_key] = "VERIFIED"
-        body = _append_log(body, now_iso, initiator, f"VERIFY PASS {target_key}", args.note)
-        if targets and all(str(st) == "VERIFIED" for st in targets.values()):
-            month_tag = _now_local().strftime("%Y-%m")
+        if bool(meta.get("blocked_human", False)):
+            print(f"ERROR BLOCKED_HUMAN {ticket_id}: locked after bounce >= {BOUNCE_LIMIT}; escalate to human and run unlock.")
+            return 1
+
+        ticket_type = str(meta.get("type", "")).lower()
+        if ticket_type != "task":
+            raise SystemExit(
+                f"[ERROR] `verify` only applies to `task` tickets ({ticket_id} is `{ticket_type}`)."
+            )
+
+        initiator = str(meta.get("from", ""))
+        if actor.lower() != initiator.lower():
+            raise SystemExit(
+                f"[ERROR] Permission denied: only initiator {initiator} may call `verify` (got {actor})."
+            )
+
+        targets = meta.get("targets")
+        if not isinstance(targets, dict):
+            raise SystemExit(f"[ERROR] Invalid targets map in {ticket_path.name}")
+
+        target_key = _match_key_ci(targets, target_req)
+        if target_key is None:
+            raise SystemExit(
+                f"[ERROR] Target {target_req} is not in ticket targets ({', '.join(targets.keys())})."
+            )
+
+        current_status = str(targets[target_key]).upper()
+        if current_status == "VERIFIED":
+            raise SystemExit(f"[ERROR] Target {target_key} is already VERIFIED.")
+        if current_status != "FIXED":
+            raise SystemExit(
+                f"[ERROR] Cannot verify {target_key}: current status is {current_status}, expected FIXED. "
+                f"Wait for {target_key} to submit `update --status FIXED` first."
+            )
+
+        now_iso = _now_iso()
+        meta["updated_at"] = now_iso
+
+        if result == "pass":
+            targets[target_key] = "VERIFIED"
+            body = _append_log(body, now_iso, initiator, f"VERIFY PASS {target_key}", args.note)
+            if targets and all(str(st) == "VERIFIED" for st in targets.values()):
+                month_tag = _now_local().strftime("%Y-%m")
+                body = _append_log(
+                    body,
+                    now_iso,
+                    "SYSTEM",
+                    "ARCHIVED",
+                    f"All recipients VERIFIED; automatically archived to .collab/archive/{month_tag}/.",
+                )
+                _atomic_write_text(ticket_path, _serialize_ticket(meta, body))
+                dest_path = _atomic_move_to_archive(ticket_path, archive_dir, month=month_tag)
+                archive_rel = str(dest_path.relative_to(root)).replace("\\", "/")
+                print(f"OK verify {ticket_id} {target_key}=VERIFIED (ARCHIVED -> {archive_rel})")
+                print("NEXT: 评估是否属可复发规范漏洞；若是，提议向 .collab/CONTRACT.md 新增 ### R-XX: 条款。")
+            else:
+                _atomic_write_text(ticket_path, _serialize_ticket(meta, body))
+                pending = ",".join(f"{k}:{v}" for k, v in targets.items() if str(v) != "VERIFIED")
+                print(f"OK verify {ticket_id} {target_key}=VERIFIED (PENDING: {pending})")
+            return 0
+
+        # result == "reject"
+        bounce_count = int(meta.get("bounce_count", 0)) + 1
+        meta["bounce_count"] = bounce_count
+        body = _append_log(
+            body, now_iso, initiator, f"VERIFY REJECT {target_key} (bounce #{bounce_count})", args.note
+        )
+        if bounce_count >= BOUNCE_LIMIT:
+            meta["blocked_human"] = True
+            targets[target_key] = "BLOCKED_HUMAN"
             body = _append_log(
                 body,
                 now_iso,
                 "SYSTEM",
-                "ARCHIVED",
-                f"All recipients VERIFIED; automatically archived to .collab/archive/{month_tag}/.",
+                "BLOCKED_HUMAN",
+                (
+                    f"bounce_count reached {bounce_count} (>={BOUNCE_LIMIT}); anti-ping-pong circuit breaker triggered. "
+                    "All agents MUST stop editing/re-assigning and escalate to human arbitration."
+                ),
             )
             _atomic_write_text(ticket_path, _serialize_ticket(meta, body))
-            dest_path = _atomic_move_to_archive(ticket_path, archive_dir, month=month_tag)
-            archive_rel = str(dest_path.relative_to(root)).replace("\\", "/")
-            print(f"OK verify {ticket_id} {target_key}=VERIFIED (ARCHIVED -> {archive_rel})")
-            print("NEXT: 评估是否属可复发规范漏洞；若是，提议向 .collab/CONTRACT.md 新增 ### R-XX: 条款。")
+            print(f"ALERT BLOCKED_HUMAN {ticket_id} {target_key}=BLOCKED_HUMAN (bounce={bounce_count}/{BOUNCE_LIMIT})")
+            print("STOP: 禁止继续派单或修改，立即向用户汇报分歧，裁决并修订 CONTRACT.md 后执行 unlock。")
         else:
+            targets[target_key] = "OPEN"
             _atomic_write_text(ticket_path, _serialize_ticket(meta, body))
-            pending = ",".join(f"{k}:{v}" for k, v in targets.items() if str(v) != "VERIFIED")
-            print(f"OK verify {ticket_id} {target_key}=VERIFIED (PENDING: {pending})")
-        return 0
-
-    # result == "reject"
-    bounce_count = int(meta.get("bounce_count", 0)) + 1
-    meta["bounce_count"] = bounce_count
-    body = _append_log(
-        body, now_iso, initiator, f"VERIFY REJECT {target_key} (bounce #{bounce_count})", args.note
-    )
-    if bounce_count >= BOUNCE_LIMIT:
-        meta["blocked_human"] = True
-        targets[target_key] = "BLOCKED_HUMAN"
-        body = _append_log(
-            body,
-            now_iso,
-            "SYSTEM",
-            "BLOCKED_HUMAN",
-            (
-                f"bounce_count reached {bounce_count} (>={BOUNCE_LIMIT}); anti-ping-pong circuit breaker triggered. "
-                "All agents MUST stop editing/re-assigning and escalate to human arbitration."
-            ),
-        )
-        _atomic_write_text(ticket_path, _serialize_ticket(meta, body))
-        print(f"ALERT BLOCKED_HUMAN {ticket_id} {target_key}=BLOCKED_HUMAN (bounce={bounce_count}/{BOUNCE_LIMIT})")
-        print("STOP: 禁止继续派单或修改，立即向用户汇报分歧，裁决并修订 CONTRACT.md 后执行 unlock。")
-    else:
-        targets[target_key] = "OPEN"
-        _atomic_write_text(ticket_path, _serialize_ticket(meta, body))
-        print(f"OK verify {ticket_id} {target_key}=OPEN (REJECT bounce={bounce_count}/{BOUNCE_LIMIT})")
+            print(f"OK verify {ticket_id} {target_key}=OPEN (REJECT bounce={bounce_count}/{BOUNCE_LIMIT})")
     return 0
 
 
@@ -1074,35 +1184,38 @@ def cmd_unlock(args: argparse.Namespace) -> int:
     _, collab_dir = _resolve_project_root(args.root)
     open_dir = _ensure_within(collab_dir / "open", collab_dir)
 
-    ticket_path = _resolve_open_ticket(open_dir, args.id)
-    meta, body = _load_ticket(ticket_path)
-    ticket_id = str(meta.get("id", ticket_path.stem))
-
-    targets = meta.get("targets")
-    if not isinstance(targets, dict):
-        raise SystemExit(f"[ERROR] Invalid targets map in {ticket_path.name}")
-
-    is_locked = bool(meta.get("blocked_human", False)) or any(
-        str(v) == "BLOCKED_HUMAN" for v in targets.values()
-    )
-    if not is_locked:
-        print(f"ERROR unlock {ticket_id}: ticket is not in BLOCKED_HUMAN state.")
-        return 1
-
-    now_iso = _now_iso()
-    meta["blocked_human"] = False
-    meta["bounce_count"] = 0
-    meta["updated_at"] = now_iso
-
-    restored: list[str] = []
-    for k, v in list(targets.items()):
-        if str(v) in {"BLOCKED_HUMAN", "BLOCKED"}:
-            targets[k] = "OPEN"
-            restored.append(k)
-
+    stem = _normalize_ticket_stem(args.id)
     actor = _normalize_role(args.by) if args.by else "HUMAN"
-    body = _append_log(body, now_iso, actor, "UNLOCK -> OPEN", args.note)
-    _atomic_write_text(ticket_path, _serialize_ticket(meta, body))
+
+    with _file_lock(collab_dir, _ticket_lock_name(stem)):
+        ticket_path = _resolve_open_ticket(open_dir, stem)
+        meta, body = _load_ticket(ticket_path)
+        ticket_id = str(meta.get("id", ticket_path.stem))
+
+        targets = meta.get("targets")
+        if not isinstance(targets, dict):
+            raise SystemExit(f"[ERROR] Invalid targets map in {ticket_path.name}")
+
+        is_locked = bool(meta.get("blocked_human", False)) or any(
+            str(v) == "BLOCKED_HUMAN" for v in targets.values()
+        )
+        if not is_locked:
+            print(f"ERROR unlock {ticket_id}: ticket is not in BLOCKED_HUMAN state.")
+            return 1
+
+        now_iso = _now_iso()
+        meta["blocked_human"] = False
+        meta["bounce_count"] = 0
+        meta["updated_at"] = now_iso
+
+        restored: list[str] = []
+        for k, v in list(targets.items()):
+            if str(v) in {"BLOCKED_HUMAN", "BLOCKED"}:
+                targets[k] = "OPEN"
+                restored.append(k)
+
+        body = _append_log(body, now_iso, actor, "UNLOCK -> OPEN", args.note)
+        _atomic_write_text(ticket_path, _serialize_ticket(meta, body))
 
     restored_str = ",".join(restored) if restored else "none"
     print(f"OK unlock {ticket_id} restored={restored_str} -> OPEN (bounce=0)")
@@ -1282,10 +1395,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ver = sub.add_parser(
         "verify",
-        help="Initiator-only pass/reject on a target; auto-archives all-VERIFIED task or triggers BLOCKED_HUMAN.",
+        help="Initiator-only pass/reject on a FIXED target; auto-archives all-VERIFIED task or triggers BLOCKED_HUMAN.",
         description=(
-            "Only the ticket's `from` initiator may call `verify`. "
-            "2nd reject locks the ticket as BLOCKED_HUMAN until human arbitration + `unlock`."
+            "Only the ticket's `from` initiator may call `verify`, and target status must be FIXED "
+            "(OPEN/BLOCKED targets are rejected). 2nd reject locks the ticket as BLOCKED_HUMAN until `unlock`."
         ),
     )
     p_ver.add_argument("id", help="Ticket ID (with or without .md).")
